@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+"""
+zapomatic - nmap discovery + deep enumeration + OWASP ZAP, in one command.
+
+Single file, two roles:
+  * on the host      : stdlib-only launcher. Builds a Docker image from the
+                       embedded Dockerfile on first run, then runs it with
+                       host networking so nmap sees your real LAN.
+  * in the container : the actual app (nmap, ZAP, rich are preinstalled there).
+
+Only scan networks you own or are explicitly authorized to test.
+"""
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+VERSION = "0.1.0"
+IN_CONTAINER = os.environ.get("ZAPOMATIC_IN_CONTAINER") == "1"
+
+DOCKERFILE = """FROM ghcr.io/zaproxy/zaproxy:stable
+USER root
+ENV PIP_BREAK_SYSTEM_PACKAGES=1 DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends nmap iproute2 python3-pip \\
+ && pip3 install --no-cache-dir rich questionary \\
+ && rm -rf /var/lib/apt/lists/*
+COPY zapomatic.py /opt/zapomatic/zapomatic.py
+ENV ZAPOMATIC_IN_CONTAINER=1
+WORKDIR /reports
+ENTRYPOINT ["python3", "/opt/zapomatic/zapomatic.py"]
+"""
+
+
+# ============================================================================
+# Host-side launcher (stdlib only)
+# ============================================================================
+def host_main():
+    argv = sys.argv[1:]
+    rebuild = "--rebuild" in argv
+    argv = [a for a in argv if a != "--rebuild"]
+
+    docker = shutil.which("docker")
+    if not docker:
+        sys.exit("zapomatic needs Docker: https://docs.docker.com/engine/install/")
+    if subprocess.run([docker, "info"], capture_output=True).returncode:
+        sys.exit("Cannot reach the Docker daemon (not running, or add yourself to the 'docker' group).")
+
+    src = Path(__file__).resolve().read_bytes()
+    tag = "zapomatic:" + hashlib.sha256(src).hexdigest()[:12]
+    if rebuild or subprocess.run([docker, "image", "inspect", tag], capture_output=True).returncode:
+        print("zapomatic: first run - building the image (one-time, a few minutes)...", file=sys.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "Dockerfile").write_text(DOCKERFILE)
+            (Path(d) / "zapomatic.py").write_bytes(src)
+            r = subprocess.run([docker, "build", "-t", tag, d], capture_output=True, text=True)
+            if r.returncode:
+                sys.exit("image build failed:\n" + r.stdout[-2000:] + r.stderr[-2000:])
+        print("zapomatic: image ready.", file=sys.stderr)
+
+    # Use the invoking user's home even under sudo, and chown results back to them.
+    uid = int(os.environ.get("SUDO_UID", os.getuid()))
+    gid = int(os.environ.get("SUDO_GID", os.getgid()))
+    home = Path(os.path.expanduser("~" + os.environ["SUDO_USER"])) if os.environ.get("SUDO_USER") else Path.home()
+    reports = Path(os.environ.get("ZAPOMATIC_REPORTS", home / "zapomatic-reports"))
+    config = home / ".zapomatic"
+    for p in (reports, config):
+        p.mkdir(parents=True, exist_ok=True)
+        os.chown(p, uid, gid) if os.geteuid() == 0 else None
+
+    cmd = [docker, "run", "--rm", "--network", "host",
+           "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN",
+           "-e", f"HOST_UID={uid}", "-e", f"HOST_GID={gid}",
+           "-e", "TERM=" + os.environ.get("TERM", "xterm-256color"),
+           "-v", f"{reports}:/reports", "-v", f"{config}:/config"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        cmd.append("-it")
+    cmd += [tag] + argv
+    os.execvp(docker, cmd)
+
+
+if not IN_CONTAINER:
+    if __name__ == "__main__":
+        host_main()
+    sys.exit(0)
+
+# ============================================================================
+# Container-side app
+# ============================================================================
+import argparse  # noqa: E402
+import html  # noqa: E402
+import ipaddress  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import re  # noqa: E402
+import secrets  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.parse  # noqa: E402
+import urllib.request  # noqa: E402
+import xml.etree.ElementTree as ET  # noqa: E402
+from collections import Counter  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+from rich.console import Console  # noqa: E402
+from rich.panel import Panel  # noqa: E402
+from rich.progress import (BarColumn, Progress, SpinnerColumn, TaskProgressColumn,  # noqa: E402
+                           TextColumn, TimeElapsedColumn)
+from rich.prompt import Confirm  # noqa: E402
+from rich.table import Table  # noqa: E402
+
+WEB_PORTS = "80,81,443,591,3000,5000,5001,7001,8000,8008,8080,8081,8082,8088,8181,8443,8888,9000,9090,9443"
+ZAP_SH = os.environ.get("ZAP_SH", "/zap/zap.sh")
+ZAP_PORT = 8090
+RISKS = ["High", "Medium", "Low", "Informational"]
+RCOL = {"High": "red", "Medium": "dark_orange", "Low": "yellow", "Informational": "cyan"}
+PCT = re.compile(r"About ([\d.]+)% done")
+
+PROFILES = {
+    "quick": dict(ports=WEB_PORTS, full_detail=False, spider=90, ajax=False, active=False, budget=180, os=False),
+    "comprehensive": dict(ports="-", full_detail=True, spider=600, ajax=True, active=True, budget=2700, os=True),
+}
+
+console = Console()
+INTERACTIVE = False
+
+
+# ---------------------------------------------------------------- UI helpers
+def banner():
+    Z = ["███████╗", "╚══███╔╝", "  ███╔╝ ", " ███╔╝  ", "███████╗", "╚══════╝"]
+    A = [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"]
+    P = ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔═══╝ ", "██║     ", "╚═╝     "]
+    B = ["  ▗▟█▘ ", " ▗▟█▘  ", "▗▟██▄▖ ", "  ▟█▘  ", " ▟█▘   ", "▟▘     "]
+    console.print()
+    for i in range(6):
+        left = f"[bold cyan]{Z[i]}{A[i]}{P[i]}[/]"
+        bolts = f"[bold yellow]{B[i]}[/][bold bright_yellow]{B[i]}[/][bold dark_orange]{B[i]}[/]"
+        console.print("  " + left + "  " + bolts)
+    console.print(f"  [bold]-o-matic[/]  [dim]v{VERSION} · nmap ➜ deep scan ➜ OWASP ZAP, one command[/]")
+    console.print("  [dim]powered by OWASP ZAP & nmap · independent project, not affiliated[/]\n")
+
+
+def stage(n, title):
+    console.print()
+    console.rule(f"[bold cyan]Stage {n} · {title}[/]", style="cyan")
+
+
+def mkprogress():
+    return Progress(SpinnerColumn("dots"), TextColumn("[bold]{task.description:<34}"),
+                    BarColumn(bar_width=None), TaskProgressColumn(), TimeElapsedColumn(),
+                    console=console)
+
+
+def die(msg, code=2):
+    console.print(f"[bold red]✗[/] {msg}")
+    sys.exit(code)
+
+
+def fmt_secs(s):
+    s = int(s)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+# ------------------------------------------------------------------- args
+def parse_duration(s):
+    m = re.fullmatch(r"(\d+)\s*([smh]?)", s.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("use e.g. 90s, 15m, 2h")
+    return int(m[1]) * {"": 60, "s": 1, "m": 60, "h": 3600}[m[2]]
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        prog="zapomatic",
+        description="Discover web servers with nmap, enumerate them, and scan them with OWASP ZAP.",
+        epilog="examples:\n  zapomatic                         quick scan of your LAN\n"
+               "  zapomatic 10.0.0.0/24             quick scan of a range\n"
+               "  zapomatic 10.0.0.5 comprehensive  full scan of one host\n"
+               "reports: ~/zapomatic-reports/ (override with ZAPOMATIC_REPORTS)",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("targets", nargs="*", help="IP / CIDR / range / hostname (default: your whole LAN). "
+                                               "Add the word 'comprehensive' for a full scan.")
+    ap.add_argument("-c", "--comprehensive", action="store_true", help="all ports, deep nmap, ZAP active scan")
+    g = ap.add_argument_group("advanced")
+    g.add_argument("--active", action="store_true", help="enable ZAP active (attack) scan in quick mode")
+    g.add_argument("--no-active", action="store_true", help="disable ZAP active scan in comprehensive mode")
+    g.add_argument("--ports", help="ports to probe, nmap syntax ('-' = all 65535)")
+    g.add_argument("--max-time", type=parse_duration, metavar="DUR", help="ZAP time budget per target (e.g. 10m)")
+    g.add_argument("--os-detect", action="store_true", help="nmap OS detection")
+    g.add_argument("--exclude", action="append", default=[], metavar="HOST", help="exclude host/range (repeatable)")
+    g.add_argument("--skip-zap", action="store_true", help="stop after nmap stages")
+    g.add_argument("--from-scan", nargs="?", const="last", metavar="DIR",
+                   help="skip nmap; run ZAP on the web servers from a previous scan ('last' or a report folder name)")
+    g.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmations")
+    g.add_argument("--accept-terms", action="store_true", help="accept the authorized-use notice (non-interactive)")
+    g.add_argument("--json", action="store_true", help="print final summary as JSON on stdout (UI goes to stderr)")
+    g.add_argument("--no-color", action="store_true")
+    g.add_argument("--rebuild", action="store_true", help="rebuild the Docker image")
+    ap.add_argument("--version", action="version", version=f"zapomatic {VERSION}")
+    a = ap.parse_args()
+    words = [t for t in a.targets if t.lower() in ("comprehensive", "full")]
+    a.targets = [t for t in a.targets if t not in words]
+    a.comprehensive = a.comprehensive or bool(words)
+    return a
+
+
+# ------------------------------------------------------------------ targets
+def detect_lan():
+    try:
+        dev = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "default"]))[0]["dev"]
+        info = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "dev", dev]))[0]["addr_info"][0]
+        return ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}").network, dev
+    except Exception:
+        return None, None
+
+
+def resolve_targets(args):
+    if args.targets:
+        for t in args.targets:
+            if t.startswith("-"):
+                die(f"invalid target: {t}")
+        return args.targets
+    net, dev = detect_lan()
+    if not net:
+        die("couldn't detect your LAN - pass a target, e.g. zapomatic 192.168.1.0/24")
+    if net.num_addresses > 65536:
+        die(f"auto-detected network {net} is too large to sweep by default; pass a narrower target.")
+    console.print(f"[bold]Target:[/] whole LAN [cyan]{net}[/] [dim](interface {dev})[/]")
+    return [str(net)]
+
+
+def is_single_host(targets):
+    return len(targets) == 1 and not re.search(r"[/,*]|\d+-\d+", targets[0])
+
+
+def ensure_ack(args):
+    ack = Path("/config/ack")
+    if ack.exists():
+        return
+    if not args.accept_terms:
+        if not INTERACTIVE:
+            die("first run: re-run interactively once, or pass --accept-terms.")
+        console.print(Panel(
+            "zapomatic runs port scans and OWASP ZAP against the targets you give it.\n"
+            "Only scan systems you [bold]own or are explicitly authorized[/] to test. Comprehensive mode sends\n"
+            "attack payloads and can disrupt fragile devices (routers, printers, cameras, IoT).",
+            title="[bold yellow]Authorized use only[/]", border_style="yellow"))
+        if not Confirm.ask("I understand and I'm authorized to scan my targets", default=False, console=console):
+            sys.exit(1)
+    try:
+        ack.write_text(datetime.now().isoformat())
+    except OSError:
+        pass
+
+
+# -------------------------------------------------------------------- nmap
+def run_nmap(args, xml, pg=None, tid=None):
+    cmd = ["nmap", "--stats-every", "1s", "-oX", str(xml)] + args
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    tail = []
+    for line in p.stdout:
+        tail = (tail + [line])[-8:]
+        m = PCT.search(line)
+        if m and pg:
+            pg.update(tid, completed=float(m[1]))
+    p.wait()
+    if not Path(xml).exists():
+        raise RuntimeError("nmap failed: " + "".join(tail).strip())
+    if pg:
+        pg.update(tid, completed=100)
+
+
+def parse_hosts(xml_path):
+    hosts = {}
+    for h in ET.parse(xml_path).getroot().findall("host"):
+        st = h.find("status")
+        if st is None or st.get("state") != "up":
+            continue
+        ip, mac, vendor = None, "", ""
+        for a in h.findall("address"):
+            if a.get("addrtype") in ("ipv4", "ipv6"):
+                ip = a.get("addr")
+            elif a.get("addrtype") == "mac":
+                mac, vendor = a.get("addr"), a.get("vendor", "")
+        if not ip:
+            continue
+        ports = []
+        for p in h.findall("ports/port"):
+            s = p.find("state")
+            if s is None or s.get("state") != "open":
+                continue
+            sv = p.find("service")
+            sv = sv if sv is not None else ET.Element("service")
+            ports.append(dict(port=int(p.get("portid")), proto=p.get("protocol"), service=sv.get("name", ""),
+                              product=sv.get("product", ""), version=sv.get("version", ""),
+                              tunnel=sv.get("tunnel", ""),
+                              scripts={x.get("id"): x.get("output", "") for x in p.findall("script")}))
+        hosts[ip] = dict(ip=ip, mac=mac, vendor=vendor,
+                         names=[n.get("name") for n in h.findall("hostnames/hostname")],
+                         os=[m.get("name") for m in h.findall("os/osmatch")][:2], ports=ports)
+    return hosts
+
+
+def is_http(p):
+    return "http" in p["service"]
+
+
+def scheme(p):
+    return "https" if p["tunnel"] == "ssl" or p["service"] == "https" else "http"
+
+
+def url_of(ip, p):
+    host = f"[{ip}]" if ":" in ip else ip
+    return f"{scheme(p)}://{host}:{p['port']}"
+
+
+def port_args(ports):
+    return ["-p-"] if ports == "-" else ["-p", ports]
+
+
+# ------------------------------------------------------------------ stages
+def stage_hosts(targets, excl, out):
+    stage(1, "Host discovery")
+    with mkprogress() as pg:
+        t = pg.add_task("Sweeping network", total=100)
+        run_nmap(["-sn"] + (["--exclude", ",".join(excl)] if excl else []) + targets, out / "01_hosts.xml", pg, t)
+    hosts = parse_hosts(out / "01_hosts.xml")
+    tb = Table(show_edge=False, header_style="bold")
+    for c in ("Host", "Name", "MAC vendor"):
+        tb.add_column(c)
+    for h in hosts.values():
+        tb.add_row(h["ip"], ", ".join(h["names"]) or "-", h["vendor"] or "-")
+    console.print(tb)
+    console.print(f"[green]✓[/] {len(hosts)} host(s) up")
+    return hosts
+
+
+def stage_web(ips, prof, out):
+    stage(2, "Web server discovery" + (" [dim](all ports)[/]" if prof["ports"] == "-" else ""))
+    args = ["-Pn", "-sV", "--open", "-T4"] + port_args(prof["ports"]) + \
+           ([] if prof["full_detail"] else ["--version-light"]) + ips
+    with mkprogress() as pg:
+        t = pg.add_task("Probing ports", total=100)
+        run_nmap(args, out / "02_web.xml", pg, t)
+    hosts = parse_hosts(out / "02_web.xml")
+    web = {ip: h for ip, h in hosts.items() if any(is_http(p) for p in h["ports"])}
+    tb = Table(show_edge=False, header_style="bold")
+    for c in ("Host", "Port", "Scheme", "Software"):
+        tb.add_column(c)
+    for ip, h in web.items():
+        for p in h["ports"]:
+            if is_http(p):
+                tb.add_row(ip, str(p["port"]), scheme(p), " ".join(x for x in (p["product"], p["version"]) if x) or "-")
+    console.print(tb)
+    console.print(f"[green]✓[/] {sum(is_http(p) for h in web.values() for p in h['ports'])} web service(s) "
+                  f"on {len(web)} host(s)")
+    return web
+
+
+def stage_detail(web, prof, args, out):
+    stage(3, "Deep enumeration")
+    quick_scripts = "http-title,http-server-header,http-headers,http-methods,ssl-cert"
+    full_scripts = "default,http-enum,http-headers,http-methods,http-robots.txt,http-cookie-flags,http-git,ssl-cert,ssl-enum-ciphers"
+    with mkprogress() as pg:
+        overall = pg.add_task("Hosts", total=len(web))
+        cur = pg.add_task("", total=100)
+        for ip, h in web.items():
+            pg.update(cur, description=f"nmap {ip}", completed=0)
+            if prof["full_detail"]:
+                ports = ",".join(str(p["port"]) for p in h["ports"])
+                a = ["-A", "-Pn", "-T4", "--script", full_scripts]
+            else:
+                ports = ",".join(str(p["port"]) for p in h["ports"] if is_http(p))
+                a = ["-Pn", "-sV", "-T4", "--script", quick_scripts] + (["-O"] if args.os_detect else [])
+            if args.os_detect and "-O" not in a and "-A" not in a:
+                a.append("-O")
+            x = out / f"03_detail_{ip.replace(':', '_')}.xml"
+            try:
+                run_nmap(a + ["-p", ports, ip], x, pg, cur)
+                h.update({k: v for k, v in parse_hosts(x).get(ip, h).items() if k in ("os", "ports", "names")})
+            except RuntimeError as e:
+                console.print(f"[yellow]![/] {ip}: {e}")
+            pg.advance(overall)
+    tb = Table(show_edge=False, header_style="bold", show_lines=False)
+    for c in ("Host", "OS guess", "Open", "Web services"):
+        tb.add_column(c)
+    for ip, h in web.items():
+        svcs = []
+        for p in h["ports"]:
+            if is_http(p):
+                s = p["scripts"]
+                title = (s.get("http-title", "").splitlines() or [""])[0][:36]
+                srv = " ".join(x for x in (p["product"], p["version"]) if x) or p["service"]
+                svcs.append(f"{p['port']}: {srv}" + (f" - “{title}”" if title else ""))
+        tb.add_row(ip, (h["os"] or ["-"])[0][:30], str(len(h["ports"])), "\n".join(svcs) or "-")
+    console.print(tb)
+
+
+# --------------------------------------------------------------------- ZAP
+def free_port():
+    import socket
+    with socket.socket() as s:  # host networking: avoid clashing with services on the host
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class ZapError(RuntimeError):
+    pass
+
+
+class ZapAPI:
+    """Minimal client for ZAP's JSON API, called directly on 127.0.0.1:<port>.
+    (The zapv2 library routes calls through ZAP's proxy with Host: zap, which newer ZAP rejects.)"""
+
+    def __init__(self, port, key):
+        self.base, self.key = f"http://127.0.0.1:{port}/JSON/", key
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # ignore env proxies
+
+    def call(self, path, **params):
+        q = urllib.parse.urlencode({k: (str(v).lower() if isinstance(v, bool) else v)
+                                    for k, v in params.items() if v is not None})
+        req = urllib.request.Request(f"{self.base}{path}/?{q}", headers={"X-ZAP-API-Key": self.key})
+        try:
+            with self.opener.open(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:  # ZAP puts the real reason in the JSON body
+            body = e.read().decode(errors="replace")
+            try:
+                j = json.loads(body)
+                msg = f"{j.get('code', '')} {j.get('message') or j.get('detail') or ''}".strip()
+            except ValueError:
+                msg = body[:200]
+            raise ZapError(f"{path}: HTTP {e.code} {msg or e.reason}") from None
+
+
+def start_zap(out):
+    from rich.text import Text
+    key, port, log = secrets.token_hex(12), free_port(), out / "zap.log"
+    try:
+        with open(log, "wb") as lf:
+            proc = subprocess.Popen([ZAP_SH, "-daemon", "-silent", "-host", "127.0.0.1", "-port", str(port),
+                                     "-dir", "/tmp/zap-home", "-config", f"api.key={key}",
+                                     "-config", "api.addrs.addr.name=127.0.0.1", "-config", "api.addrs.addr.regex=false"],
+                                    stdout=lf, stderr=subprocess.STDOUT)
+    except OSError as e:
+        die(f"cannot launch {ZAP_SH}: {e}")
+    zap = ZapAPI(port, key)
+    reason = "API did not answer within 3 minutes"
+    with console.status("[bold]Starting ZAP engine…"):
+        for _ in range(90):
+            try:
+                zap.call("core/view/version")
+                return zap, proc
+            except Exception:
+                if proc.poll() is not None:
+                    reason = f"ZAP exited with code {proc.returncode}"
+                    break
+                time.sleep(2)
+    proc.terminate()
+    tail = log.read_text(errors="replace").splitlines()[-15:]
+    console.print(Panel(Text("\n".join(tail) or "(ZAP produced no output)"), border_style="red",
+                        title=f"ZAP log (last lines) · full log: {log.name} in the report folder"))
+    die(f"ZAP failed to start: {reason}.")
+
+
+def phase(pg, cur, label, pct_fn, stop_fn, deadline):
+    """Drive one ZAP phase; returns True if it completed, False if cut by the time budget."""
+    pg.update(cur, description=label, completed=0)
+    while True:
+        try:
+            pct = int(pct_fn())
+        except Exception:
+            return True
+        pg.update(cur, completed=min(pct, 100))
+        if pct >= 100:
+            return True
+        if time.time() > deadline:
+            try:
+                stop_fn()
+            except Exception:
+                pass
+            return False
+        time.sleep(2)
+
+
+def scan_url(zap, url, prof, active, budget, pg, cur, out):
+    t0 = time.time()
+    deadline = t0 + budget
+    notes = []
+    try:
+        zap.call("core/action/accessUrl", url=url, followRedirects=True)
+    except ZapError as e:  # ZAP couldn't fetch it; try the spider anyway, report if that fails too
+        notes.append(f"pre-fetch failed ({str(e)[:90]})")
+    time.sleep(1)
+
+    zap.call("spider/action/setOptionMaxDuration", Integer=max(1, math.ceil(min(prof["spider"], budget / 2) / 60)))
+    zap.call("spider/action/setOptionMaxDepth", Integer=5)
+    sid = zap.call("spider/action/scan", url=url)["scan"]
+    if not phase(pg, cur, f"{url} · spider", lambda: zap.call("spider/view/status", scanId=sid)["status"],
+                 lambda: zap.call("spider/action/stop", scanId=sid), deadline):
+        notes.append("spider cut by time limit")
+
+    if prof["ajax"]:
+        try:
+            a0 = time.time()
+            lim = max(60, min(300, deadline - a0))
+            zap.call("ajaxSpider/action/scan", url=url)
+            done = lambda: 100 if zap.call("ajaxSpider/view/status")["status"] == "stopped" \
+                else min(99, (time.time() - a0) / lim * 100)
+            if not phase(pg, cur, f"{url} · AJAX spider", done, lambda: zap.call("ajaxSpider/action/stop"), a0 + lim):
+                notes.append("AJAX spider cut by time limit")
+        except Exception:
+            notes.append("AJAX spider unavailable")
+
+    peak = [1]
+
+    def passive():
+        n = int(zap.call("pscan/view/recordsToScan")["recordsToScan"])
+        peak[0] = max(peak[0], n)
+        return 100 - n / peak[0] * 100 if n else 100
+    phase(pg, cur, f"{url} · passive analysis", passive, lambda: None, deadline)
+
+    if active:
+        aid = zap.call("ascan/action/scan", url=url, recurse=True)["scan"]
+        if not phase(pg, cur, f"{url} · active scan", lambda: zap.call("ascan/view/status", scanId=aid)["status"],
+                     lambda: zap.call("ascan/action/stop", scanId=aid), deadline):
+            notes.append("active scan cut by time limit")
+
+    alerts = zap.call("core/view/alerts", baseurl=url)["alerts"]
+    safe = re.sub(r"[^\w.-]", "_", url)
+    (out / f"04_zap_{safe}.json").write_text(json.dumps(alerts, indent=2))
+    try:
+        zap.call("reports/action/generate", title=f"zapomatic {url}", template="traditional-html", sites=url,
+                 reportFileName=f"04_zap_{safe}.html", reportDir=str(out))
+    except Exception:
+        pass
+    counts = Counter(a.get("risk") for a in alerts)
+    return dict(url=url, counts={r: counts.get(r, 0) for r in RISKS}, notes=notes,
+                seconds=int(time.time() - t0), alerts=alerts)
+
+
+def choose_targets(urls, args):
+    if args.yes or not INTERACTIVE or len(urls) == 0:
+        return urls
+    try:
+        import questionary
+        sel = questionary.checkbox("Select targets for ZAP (space = toggle, enter = go)",
+                                   choices=[questionary.Choice(u, checked=True) for u in urls]).ask()
+        return sel or []
+    except Exception:
+        return urls if Confirm.ask(f"Run ZAP against {len(urls)} target(s)?", default=True, console=console) else []
+
+
+def stage_zap(web, prof, active, budget, args, out):
+    stage(4, "OWASP ZAP " + ("[red](spider + passive + ACTIVE)[/]" if active else "[green](spider + passive, no attack traffic)[/]"))
+    urls = [url_of(ip, p) for ip, h in web.items() for p in h["ports"] if is_http(p)]
+    urls = choose_targets(urls, args)
+    if not urls:
+        console.print("[yellow]No targets selected - skipping ZAP.[/]")
+        return {}
+    results, proc = {}, None
+    try:
+        zap, proc = start_zap(out)
+        with mkprogress() as pg:
+            overall = pg.add_task("Targets", total=len(urls))
+            cur = pg.add_task("", total=100)
+            for u in urls:
+                try:
+                    results[u] = scan_url(zap, u, prof, active, budget, pg, cur, out)
+                except (ZapError, OSError) as e:
+                    pg.console.print(f"[yellow]![/] {u}: {e}")
+                    results[u] = dict(url=u, counts={r: 0 for r in RISKS}, notes=[f"FAILED: {str(e)[:110]}"],
+                                      seconds=0, alerts=[])
+                pg.advance(overall)
+    finally:
+        if proc:
+            proc.terminate()
+    return results
+
+
+# ----------------------------------------------------------------- reports
+def show_results(results):
+    stage(5, "Results")
+    if not results:
+        return
+    tb = Table(header_style="bold", show_edge=False)
+    tb.add_column("Target", no_wrap=True, overflow="fold")
+    for r in RISKS:
+        tb.add_column(r[:4] if r == "Informational" else r, justify="right", style=RCOL[r])
+    tb.add_column("Time", justify="right")
+    tb.add_column("Notes", style="dim")
+    for r in results.values():
+        tb.add_row(r["url"], *[str(r["counts"][k]) for k in RISKS], fmt_secs(r["seconds"]), "; ".join(r["notes"]))
+    console.print(tb)
+
+    agg = Counter()
+    for r in results.values():
+        for a in r["alerts"]:
+            agg[(a.get("risk"), a.get("alert"))] += 1
+    top = sorted(agg.items(), key=lambda kv: (RISKS.index(kv[0][0]) if kv[0][0] in RISKS else 9, -kv[1]))[:12]
+    if top:
+        ft = Table(title="Top findings", header_style="bold", show_edge=False)
+        ft.add_column("Risk")
+        ft.add_column("Finding")
+        ft.add_column("Hits", justify="right")
+        for (risk, name), n in top:
+            ft.add_row(f"[{RCOL.get(risk, 'white')}]{risk}[/]", name, str(n))
+        console.print(ft)
+
+
+def write_html(path, meta, hosts, results):
+    e = html.escape
+    badge = {"High": "#d32f2f", "Medium": "#f57c00", "Low": "#fbc02d", "Informational": "#0097a7"}
+    parts = [f"<!doctype html><meta charset=utf-8><title>zapomatic report</title><style>"
+             "body{font:15px system-ui;max-width:1000px;margin:2rem auto;padding:0 1rem}"
+             "table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}"
+             ".b{color:#fff;border-radius:4px;padding:1px 7px;font-size:12px}</style>"
+             f"<h1>⚡ zapomatic report</h1><p>{e(meta['started'])} · mode <b>{e(meta['mode'])}</b> · "
+             f"targets {e(', '.join(meta['targets']))}</p>",
+             "<h2>Web services</h2><table><tr><th>Host<th>OS<th>Port<th>Software</tr>"]
+    for ip, h in hosts.items():
+        for p in h["ports"]:
+            if is_http(p):
+                parts.append(f"<tr><td>{e(ip)}<td>{e((h['os'] or ['-'])[0])}<td>{p['port']}"
+                             f"<td>{e(' '.join(x for x in (p['product'], p['version']) if x))}</tr>")
+    parts.append("</table>")
+    for r in results.values():
+        parts.append(f"<h2>{e(r['url'])}</h2><p>" + " ".join(
+            f"<span class=b style='background:{badge[k]}'>{k}: {r['counts'][k]}</span>" for k in RISKS) + "</p>")
+        parts.append("<table><tr><th>Risk<th>Finding<th>URL</tr>")
+        for a in sorted(r["alerts"], key=lambda a: RISKS.index(a["risk"]) if a.get("risk") in RISKS else 9)[:200]:
+            parts.append(f"<tr><td>{e(a.get('risk', ''))}<td>{e(a.get('alert', ''))}<td>{e(a.get('url', ''))[:90]}</tr>")
+        parts.append("</table>")
+    path.write_text("".join(parts))
+
+
+def finalize(out, meta, hosts, results, args):
+    (out / "summary.json").write_text(json.dumps(
+        dict(meta=meta, hosts=hosts, zap={u: {k: v for k, v in r.items() if k != "alerts"} for u, r in results.items()}),
+        indent=2))
+    write_html(out / "index.html", meta, hosts, results)
+    uid, gid = os.environ.get("HOST_UID"), os.environ.get("HOST_GID")
+    if uid:
+        for p in [out, *out.rglob("*")]:
+            try:
+                os.chown(p, int(uid), int(gid))
+            except OSError:
+                pass
+    shown = f"~/zapomatic-reports/{out.name}/index.html" if str(out).startswith("/reports") else str(out / "index.html")
+    tot = Counter()
+    for r in results.values():
+        tot.update(r["counts"])
+    summary = "  ".join(f"[{RCOL[k]}]{k[:4] if k == 'Informational' else k}: {tot.get(k, 0)}[/]" for k in RISKS)
+    console.print(Panel(f"[bold]{len(hosts)}[/] host(s) with web services · [bold]{len(results)}[/] ZAP target(s)\n"
+                        f"{summary}\n\nReport: [bold cyan]{shown}[/]",
+                        title="[bold green]⚡ Done[/]", border_style="green"))
+    if args.json:
+        print(json.dumps(json.loads((out / "summary.json").read_text()), indent=2))
+
+
+# -------------------------------------------------------------------- main
+def load_previous(ref, root):
+    """Load web hosts from an earlier report folder (summary.json, or rebuilt from the saved nmap XML)."""
+    root = Path(root)
+    if ref == "last":
+        found = sorted(d for d in root.iterdir() if d.is_dir() and ((d / "summary.json").exists() or (d / "02_web.xml").exists()))
+        if not found:
+            die(f"no previous scans found in {root}")
+        d = found[-1]
+    else:
+        d = Path(ref) if Path(ref).is_dir() else root / ref
+        if not d.is_dir():
+            die(f"previous scan not found: {ref}")
+    if (d / "summary.json").exists():
+        data = json.loads((d / "summary.json").read_text())
+        hosts, targets = data.get("hosts") or {}, data.get("meta", {}).get("targets", [])
+    else:  # e.g. a run that crashed before finishing
+        hosts, targets = (parse_hosts(d / "02_web.xml") if (d / "02_web.xml").exists() else {}), []
+        for x in d.glob("03_detail_*.xml"):
+            for ip, h in parse_hosts(x).items():
+                if ip in hosts:
+                    hosts[ip].update({k: h[k] for k in ("os", "ports", "names")})
+    hosts = {ip: h for ip, h in hosts.items() if any(is_http(p) for p in h["ports"])}
+    if not hosts:
+        die(f"no web servers recorded in {d.name}")
+    return d, hosts, targets
+
+
+def checkpoint(out, meta, hosts):
+    """Save the nmap findings early so a later ZAP failure never loses them (and --from-scan can reuse them)."""
+    (out / "summary.json").write_text(json.dumps(dict(meta=meta, hosts=hosts, zap={}), indent=2))
+
+
+def app_main():
+    global console, INTERACTIVE
+    args = parse_args()
+    console = Console(stderr=args.json, no_color=args.no_color, highlight=False)
+    INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty() and not args.json
+    if not shutil.which("nmap"):
+        die("nmap missing - try: zapomatic --rebuild")
+
+    prof = dict(PROFILES["comprehensive" if args.comprehensive else "quick"])
+    if args.ports:
+        prof["ports"] = args.ports
+    active = (prof["active"] or args.active) and not args.no_active
+    budget = args.max_time or (900 if active and not args.comprehensive else prof["budget"])
+
+    banner()
+    ensure_ack(args)
+    prev = None
+    if args.from_scan:
+        prev, prev_hosts, targets = load_previous(args.from_scan, os.environ.get("ZAPOMATIC_OUT", "/reports"))
+        console.print(f"[bold]Reusing[/] [cyan]{prev.name}[/]: {len(prev_hosts)} host(s) with web services [dim](skipping nmap)[/]")
+    else:
+        targets = resolve_targets(args)
+    if active and not args.skip_zap and not args.yes:
+        if not INTERACTIVE:
+            die("ZAP active scanning needs confirmation: pass --yes (you must be authorized to test these targets).")
+        console.print("[yellow]⚠ Active scanning sends attack payloads and may disrupt fragile devices.[/]")
+        if not Confirm.ask("Continue?", default=False, console=console):
+            sys.exit(1)
+
+    out = Path(os.environ.get("ZAPOMATIC_OUT", "/reports")) / datetime.now().strftime("%Y%m%d_%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    meta = dict(started=datetime.now().isoformat(timespec="seconds"), mode="comprehensive" if args.comprehensive else "quick",
+                targets=targets, active_scan=active, version=VERSION, from_scan=prev.name if prev else None)
+    hosts, results = {}, {}
+    try:
+        if prev:
+            web = hosts = prev_hosts
+        else:
+            if is_single_host(targets):
+                ips = targets
+            else:
+                up = stage_hosts(targets, args.exclude, out)
+                if not up:
+                    die("no hosts responded.", 1)
+                ips = list(up)
+            web = stage_web(ips, prof, out)
+            hosts = web
+            checkpoint(out, meta, hosts)
+        if not web:
+            console.print("[yellow]No web servers found.[/]")
+        else:
+            if not prev:
+                stage_detail(web, prof, args, out)
+                checkpoint(out, meta, hosts)
+            if not args.skip_zap:
+                results = stage_zap(web, prof, active, budget, args, out)
+        show_results(results)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted - saving partial results…[/]")
+    except (RuntimeError, OSError) as e:
+        console.print(f"[red]✗ {e}[/]")
+    finalize(out, meta, hosts, results, args)
+
+
+if __name__ == "__main__":
+    app_main()
